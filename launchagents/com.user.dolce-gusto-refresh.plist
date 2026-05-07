@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.user.dolce-gusto-refresh</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <!-- Adapter le chemin vers votre venv Python -->
+        <string>/path/to/.dolce_gusto_venv/bin/python3</string>
+        <string>/path/to/dolce_gusto_scrape_and_push.py</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HA_URL</key>
+        <string>YOUR_HA_URL</string>
+        <key>HA_TOKEN</key>
+        <string>YOUR_HA_TOKEN</string>
+        <key>DG_USE_KEYCHAIN</key>
+        <string>1</string>
+        <key>DG_CAPSOLVER_KEY</key>
+        <string>YOUR_CAPSOLVER_KEY</string>
+        <key>PATH</key>
+        <string>/path/to/.dolce_gusto_venv/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>HOME</key>
+        <string>/Users/YOUR_USERNAME</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StartInterval</key>
+    <integer>14400</integer>
+
+    <key>StandardOutPath</key>
+    <string>/tmp/dolce-gusto-playwright.out.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/tmp/dolce-gusto-playwright.err.log</string>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

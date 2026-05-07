@@ -1,0 +1,8 @@
+.env
+*.log
+*.state
+*.pyc
+__pycache__/
+.dolce_gusto_playwright_profile/
+.dolce_gusto_venv/
+/tmp/
