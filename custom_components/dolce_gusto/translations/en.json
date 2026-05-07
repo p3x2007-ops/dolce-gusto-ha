@@ -1,0 +1,23 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Dolce Gusto Login",
+        "description": "Enter your dolce-gusto.fr account credentials",
+        "data": {
+          "email": "Email address",
+          "password": "Password",
+          "capsolver_key": "CapSolver API key (optional)"
+        },
+        "data_description": {
+          "email": "Your Dolce Gusto account email address",
+          "password": "Your Dolce Gusto account password",
+          "capsolver_key": "CapSolver key for automatic reCAPTCHA solving"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "This account is already configured"
+    }
+  }
+}

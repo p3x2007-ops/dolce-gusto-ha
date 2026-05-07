@@ -1,0 +1,11 @@
+{
+  "domain": "dolce_gusto",
+  "name": "Dolce Gusto",
+  "codeowners": ["@p3x2007-ops"],
+  "config_flow": true,
+  "documentation": "https://github.com/p3x2007-ops/dolce-gusto-ha",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/p3x2007-ops/dolce-gusto-ha/issues",
+  "requirements": [],
+  "version": "3.0.0"
+}
