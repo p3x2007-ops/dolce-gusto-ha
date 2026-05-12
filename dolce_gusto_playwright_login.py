@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/Users/iMac/.dolce_gusto_venv/bin/python3
 """Dolce Gusto — login autonome via Playwright + CapSolver token injection.
 
 Stratégie : on laisse Playwright gérer Imperva (vrai Chrome = _abck valide),
@@ -36,14 +36,15 @@ import subprocess
 import sys
 import time
 import urllib.request
-from pathlib import Path
 
 LOGIN_URL         = "https://www.dolce-gusto.fr/customer/account/login/"
 HOME_URL          = "https://www.dolce-gusto.fr/"
 SITEKEY           = "6LeLpHAoAAAAAJPhOpL_JvPOQLuIKhyaKcNfk7Nf"
 PAGE_ACTION       = "login"
-USER_DATA_DIR_DEF = str(Path.home() / ".dolce_gusto_playwright_profile")
+HA_URL_DEF        = ""  # Set via HA_URL env var (in LaunchAgent plist)
+USER_DATA_DIR_DEF = "/Users/iMac/.dolce_gusto_playwright_profile"
 
+# Cookies Imperva/Akamai à ne PAS pousser à HA (ils expirent vite)
 IMPERVA_COOKIES = {
     "_abck", "bm_mi", "bm_s", "bm_so", "bm_ss", "bm_sc", "bm_sz", "bm_lso", "bm_sv",
     "ak_bmsc", "AWSALB", "AWSALBCORS",
@@ -68,7 +69,7 @@ def cap_post(url: str, data: dict) -> dict:
 
 
 def solve_recaptcha(client_key: str) -> str:
-    """Obtient un token reCAPTCHA v3 Enterprise via CapSolver."""
+    """Obtient un token reCAPTCHA v3 Enterprise via CapSolver. Retourne le token."""
     log("capsolver: createTask")
     task = cap_post("https://api.capsolver.com/createTask", {
         "clientKey": client_key,
@@ -120,6 +121,7 @@ async def human_delay(a: float = 0.8, b: float = 2.0) -> None:
 
 async def login_with_capsolver(email: str, password: str, cs_token: str) -> tuple[list[dict], str]:
     """Retourne (cookies, status)."""
+    # patchright > playwright pour échapper aux détections
     try:
         from patchright.async_api import async_playwright
     except ImportError:
@@ -149,6 +151,7 @@ async def login_with_capsolver(email: str, password: str, cs_token: str) -> tupl
             return [], "failed"
         await human_delay(5.0, 8.0)
 
+        # Accept cookies
         for sel in ["#onetrust-accept-btn-handler",
                     "button:has-text('Tout accepter')",
                     "button:has-text('Accepter')"]:
@@ -171,18 +174,21 @@ async def login_with_capsolver(email: str, password: str, cs_token: str) -> tupl
             return [], "failed"
         await human_delay(3.0, 5.0)
 
+        # Cookie banner si présent
         for sel in ["#onetrust-accept-btn-handler", "button:has-text('Accepter')"]:
             try:
                 await page.click(sel, timeout=2_000); break
             except Exception:
                 continue
 
+        # Check if already locked
         html = await page.content()
         if "temporairement bloqué" in html.lower():
             log("account locked (detected on page)")
             await ctx.close()
             return [], "locked"
 
+        # Override grecaptcha.execute to return our CapSolver token
         stub_ok = await page.evaluate(
             """(token) => {
                 if (window.grecaptcha && window.grecaptcha.execute) {
@@ -209,6 +215,7 @@ async def login_with_capsolver(email: str, password: str, cs_token: str) -> tupl
         )
         log(f"grecaptcha stub ready: {stub_ok}")
 
+        # Fill form (typed character-by-character)
         log("fill form")
         try:
             await page.click("#email", timeout=10_000)
@@ -222,6 +229,7 @@ async def login_with_capsolver(email: str, password: str, cs_token: str) -> tupl
             await ctx.close()
             return [], "failed"
 
+        # Mouse trail to submit (humanisation)
         try:
             btn = await page.query_selector("#login-form button[type=submit]")
             if btn:
@@ -233,8 +241,9 @@ async def login_with_capsolver(email: str, password: str, cs_token: str) -> tupl
                                           box["y"] + box["height"]/2, steps=12)
                     await human_delay(0.3, 0.6)
         except Exception:
-            pass
+            pass  # Non-bloquant
 
+        # Submit — wait for navigation away from login
         log("submit")
         await page.click("#login-form button[type=submit]")
         try:
@@ -249,6 +258,7 @@ async def login_with_capsolver(email: str, password: str, cs_token: str) -> tupl
         except Exception:
             pass
 
+        # Failure: inspect why
         await page.wait_for_timeout(3_000)
         html = await page.content()
         if "temporairement bloqué" in html.lower():
@@ -290,12 +300,13 @@ def keychain_get(service: str, account: str) -> str:
 
 
 async def amain() -> int:
-    ha_url   = os.environ.get("HA_URL", "").rstrip("/")
+    ha_url   = os.environ.get("HA_URL", HA_URL_DEF).rstrip("/")
     ha_token = os.environ.get("HA_TOKEN", "")
     email    = os.environ.get("DG_EMAIL", "")
     password = os.environ.get("DG_PASSWORD", "")
     cs_key   = os.environ.get("DG_CAPSOLVER_KEY", "")
 
+    # Keychain fallback si DG_USE_KEYCHAIN=1 ou variables absentes
     if os.environ.get("DG_USE_KEYCHAIN") == "1" or (not email or not password):
         if not email:
             email = keychain_get("dolce-gusto", "email")
@@ -304,9 +315,8 @@ async def amain() -> int:
         if not cs_key:
             cs_key = keychain_get("dolce-gusto", "capsolver_key")
 
-    for k, v in [("HA_URL", ha_url), ("HA_TOKEN", ha_token),
-                 ("DG_EMAIL", email), ("DG_PASSWORD", password),
-                 ("DG_CAPSOLVER_KEY", cs_key)]:
+    for k, v in [("HA_TOKEN", ha_token), ("DG_EMAIL", email),
+                 ("DG_PASSWORD", password), ("DG_CAPSOLVER_KEY", cs_key)]:
         if not v:
             log(f"ERROR: {k} not set"); return 2
 
@@ -336,11 +346,13 @@ async def amain() -> int:
     cookie_hdr = cookies_to_header(cookies, IMPERVA_COOKIES)
     log(f"pushing {len(cookie_hdr)} chars to HA")
 
+    # Essayer d'abord le service natif de l'intégration custom
     code, body = ha_post(ha_url, ha_token,
                          "/api/services/dolce_gusto/update_cookie",
                          {"cookie": cookie_hdr})
     log(f"dolce_gusto.update_cookie -> {code}")
     if code != 200:
+        # Fallback sur l'ancien python_script
         log(f"custom integration failed ({body}), trying python_script fallback")
         code, body = ha_post(ha_url, ha_token,
                              "/api/services/python_script/save_dg_cookie",
@@ -349,6 +361,7 @@ async def amain() -> int:
         if code != 200:
             log(f"push failed: {body}"); return 7
 
+    # Déclencher le refresh des données
     code, _ = ha_post(ha_url, ha_token,
                       "/api/services/dolce_gusto/refresh", {})
     log(f"dolce_gusto.refresh -> {code}")

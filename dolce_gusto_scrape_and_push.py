@@ -1,149 +1,479 @@
-#!/usr/bin/env python3
-"""Dolce Gusto — Scrape via Playwright (vrai navigateur) et push data à HA.
+#!/Users/iMac/.dolce_gusto_venv/bin/python3
+"""Dolce Gusto — Scrape + auto-login intégré via Playwright + CapSolver.
 
-Le site dolce-gusto.fr utilise Imperva + Akamai Bot Manager qui bloquent
-toute requête HTTP classique (même curl_cffi). Seul un vrai navigateur
-peut passer. Ce script utilise le profil Chrome persistant (déjà loggé)
-pour scraper les données et les pousser à HA via webhook.
+Le site dolce-gusto.fr utilise Imperva + Akamai Bot Manager. Seul un vrai
+navigateur Chrome peut passer. Ce script :
+  1. Tente un scrape avec le profil persistant (session existante)
+  2. Si session expirée → re-login inline via CapSolver (pas de script externe)
+  3. Re-scrape après login réussi
+  4. Push les données à HA via webhook
 
 Usage :
   ./dolce_gusto_scrape_and_push.py          # Scrape + push
   ./dolce_gusto_scrape_and_push.py --dry    # Scrape sans push (debug)
 
 Env vars :
-  HA_URL, HA_TOKEN   (requis sauf --dry)
+  HA_URL, HA_TOKEN              (requis sauf --dry)
+  DG_EMAIL, DG_PASSWORD         (requis pour re-login, ou Keychain)
+  DG_CAPSOLVER_KEY              (requis pour re-login, ou Keychain)
+  DG_USE_KEYCHAIN=1             (fallback Keychain macOS)
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import random
 import re
+import subprocess
 import sys
 import time
 import urllib.request
-from pathlib import Path
+from collections import Counter
 from typing import Any
 
+HA_URL_DEF = ""  # Set via HA_URL env var (in LaunchAgent plist)
 BASE_URL = "https://www.dolce-gusto.fr"
-GRAPHQL_URL = f"{BASE_URL}/graphql"
-USER_DATA_DIR = os.environ.get(
-    "DG_USER_DATA",
-    str(Path.home() / ".dolce_gusto_playwright_profile"),
-)
+LOGIN_URL = f"{BASE_URL}/customer/account/login/"
+SITEKEY = "6LeLpHAoAAAAAJPhOpL_JvPOQLuIKhyaKcNfk7Nf"
+PAGE_ACTION = "login"
+USER_DATA_DIR = "/Users/iMac/.dolce_gusto_playwright_profile"
+
+IMPERVA_COOKIES = {
+    "_abck", "bm_mi", "bm_s", "bm_so", "bm_ss", "bm_sc", "bm_sz",
+    "bm_lso", "bm_sv", "ak_bmsc", "AWSALB", "AWSALBCORS",
+}
 
 
 def log(msg: str) -> None:
     print(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} [scrape] {msg}", flush=True)
 
 
-async def scrape_via_playwright() -> dict[str, Any]:
-    """Scrape toutes les données DG via un vrai navigateur."""
+# ---------------------------------------------------------------------------
+# CapSolver — reCAPTCHA v3 Enterprise token
+# ---------------------------------------------------------------------------
+
+def cap_post(url: str, data: dict) -> dict:
+    req = urllib.request.Request(
+        url, data=json.dumps(data).encode(),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read())
+
+
+def solve_recaptcha(client_key: str) -> str:
+    log("capsolver: createTask")
+    task = cap_post("https://api.capsolver.com/createTask", {
+        "clientKey": client_key,
+        "task": {
+            "type": "ReCaptchaV3EnterpriseTaskProxyLess",
+            "websiteURL": LOGIN_URL,
+            "websiteKey": SITEKEY,
+            "pageAction": PAGE_ACTION,
+            "minScore": 0.7,
+        },
+    })
+    if task.get("errorId"):
+        raise RuntimeError(f"CapSolver createTask error: {task}")
+    task_id = task["taskId"]
+
+    for attempt in range(40):
+        time.sleep(3)
+        r = cap_post("https://api.capsolver.com/getTaskResult",
+                     {"clientKey": client_key, "taskId": task_id})
+        if r.get("status") == "ready":
+            token = r["solution"]["gRecaptchaResponse"]
+            log(f"capsolver: token obtained (len={len(token)}) in {(attempt+1)*3}s")
+            return token
+        if r.get("status") == "failed":
+            raise RuntimeError(f"CapSolver failed: {r}")
+    raise RuntimeError("CapSolver timeout")
+
+
+# ---------------------------------------------------------------------------
+# Keychain macOS
+# ---------------------------------------------------------------------------
+
+def keychain_get(service: str, account: str) -> str:
+    try:
+        result = subprocess.run(
+            ["security", "find-generic-password", "-s", service, "-a", account, "-w"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def get_credentials() -> tuple[str, str, str]:
+    email = os.environ.get("DG_EMAIL", "")
+    password = os.environ.get("DG_PASSWORD", "")
+    cs_key = os.environ.get("DG_CAPSOLVER_KEY", "")
+
+    if os.environ.get("DG_USE_KEYCHAIN") == "1" or not email or not password:
+        if not email:
+            email = keychain_get("dolce-gusto", "email")
+        if not password:
+            password = keychain_get("dolce-gusto", "password")
+        if not cs_key:
+            cs_key = keychain_get("dolce-gusto", "capsolver_key")
+
+    return email, password, cs_key
+
+
+# ---------------------------------------------------------------------------
+# Playwright — helpers
+# ---------------------------------------------------------------------------
+
+def get_playwright():
     try:
         from patchright.async_api import async_playwright
+        return async_playwright
     except ImportError:
         from playwright.async_api import async_playwright
+        return async_playwright
 
+
+async def human_delay(a: float = 0.8, b: float = 2.0) -> None:
+    await asyncio.sleep(random.uniform(a, b))
+
+
+# ---------------------------------------------------------------------------
+# Login inline — Playwright + CapSolver
+# ---------------------------------------------------------------------------
+
+async def do_login(ctx, page, email: str, password: str, cs_token: str) -> bool:
+    """Login sur la page courante ou en naviguant vers LOGIN_URL. Retourne True si ok."""
+    log("login: warmup homepage")
+    try:
+        await page.goto(f"{BASE_URL}/", wait_until="load", timeout=60_000)
+    except Exception as e:
+        log(f"login: warmup failed: {e}")
+        return False
+    await human_delay(5.0, 8.0)
+
+    # Accept cookies
+    for sel in ["#onetrust-accept-btn-handler",
+                "button:has-text('Tout accepter')",
+                "button:has-text('Accepter')"]:
+        try:
+            await page.click(sel, timeout=3_000)
+            break
+        except Exception:
+            pass
+    await human_delay(1.0, 2.0)
+    await page.mouse.wheel(0, 400)
+    await human_delay(0.6, 1.4)
+
+    log("login: goto login page")
+    try:
+        await page.goto(LOGIN_URL, wait_until="load", timeout=60_000)
+    except Exception as e:
+        log(f"login: navigation failed: {e}")
+        return False
+    await human_delay(3.0, 5.0)
+
+    # Cookie banner
+    for sel in ["#onetrust-accept-btn-handler", "button:has-text('Accepter')"]:
+        try:
+            await page.click(sel, timeout=2_000)
+            break
+        except Exception:
+            continue
+
+    html = await page.content()
+    if "temporairement bloqué" in html.lower():
+        log("login: account locked")
+        return False
+
+    # Override grecaptcha.execute
+    await page.evaluate(
+        """(token) => {
+            if (window.grecaptcha && window.grecaptcha.execute) {
+                window.grecaptcha.execute = (k, o) => Promise.resolve(token);
+                if (window.grecaptcha.enterprise)
+                    window.grecaptcha.enterprise.execute = (k, o) => Promise.resolve(token);
+            } else {
+                window.grecaptcha = {
+                    ready: (cb) => { if (cb) cb(); },
+                    execute: (k, o) => Promise.resolve(token),
+                    render: () => 0, reset: () => {},
+                    getResponse: () => token,
+                    enterprise: {
+                        ready: (cb) => { if (cb) cb(); },
+                        execute: (k, o) => Promise.resolve(token),
+                        render: () => 0, reset: () => {},
+                        getResponse: () => token,
+                    }
+                };
+            }
+        }""", cs_token
+    )
+    log("login: grecaptcha stub injected")
+
+    # Fill form
+    try:
+        await page.click("#email", timeout=10_000)
+        await page.type("#email", email, delay=random.randint(50, 120))
+        await human_delay(0.4, 0.9)
+        await page.click("#pass", timeout=10_000)
+        await page.type("#pass", password, delay=random.randint(50, 120))
+        await human_delay(0.8, 1.6)
+    except Exception as e:
+        log(f"login: form fill failed: {e}")
+        return False
+
+    # Mouse humanisation
+    try:
+        btn = await page.query_selector("#login-form button[type=submit]")
+        if btn:
+            box = await btn.bounding_box()
+            if box:
+                await page.mouse.move(box["x"] + 10, box["y"] - 40, steps=8)
+                await human_delay(0.2, 0.5)
+                await page.mouse.move(box["x"] + box["width"] / 2,
+                                      box["y"] + box["height"] / 2, steps=12)
+                await human_delay(0.3, 0.6)
+    except Exception:
+        pass
+
+    # Submit
+    log("login: submit")
+    await page.click("#login-form button[type=submit]")
+    try:
+        await page.wait_for_url(
+            lambda u: "customer/account" in u and "login" not in u,
+            timeout=35_000,
+        )
+        log(f"login: success at {page.url}")
+        return True
+    except Exception:
+        pass
+
+    await page.wait_for_timeout(3_000)
+    html = await page.content()
+    if "temporairement bloqué" in html.lower():
+        log("login: ACCOUNT LOCKED after submit")
+    elif "identifiant" in html.lower() and "incorrect" in html.lower():
+        log("login: bad credentials")
+    else:
+        log(f"login: did not redirect — url={page.url}")
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Push cookie to HA after login
+# ---------------------------------------------------------------------------
+
+def push_cookie_to_ha(ha_url: str, ha_token: str, cookies: list[dict]) -> None:
+    cookie_hdr = "; ".join(
+        f"{c['name']}={c['value']}" for c in cookies if c["name"] not in IMPERVA_COOKIES
+    )
+    log(f"pushing cookie ({len(cookie_hdr)} chars) to HA")
+
+    body = json.dumps({"cookie": cookie_hdr}).encode()
+    req = urllib.request.Request(
+        f"{ha_url}/api/services/dolce_gusto/update_cookie",
+        data=body, method="POST",
+        headers={"Authorization": f"Bearer {ha_token}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            log(f"dolce_gusto.update_cookie -> {r.status}")
+            return
+    except urllib.error.HTTPError as e:
+        log(f"dolce_gusto.update_cookie -> {e.code}")
+    except Exception as e:
+        log(f"dolce_gusto.update_cookie -> error: {e}")
+
+    # Fallback python_script
+    req2 = urllib.request.Request(
+        f"{ha_url}/api/services/python_script/save_dg_cookie",
+        data=body, method="POST",
+        headers={"Authorization": f"Bearer {ha_token}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req2, timeout=30) as r:
+            log(f"save_dg_cookie fallback -> {r.status}")
+    except Exception as e:
+        log(f"save_dg_cookie fallback -> error: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Scrape — collect data from authenticated session
+# ---------------------------------------------------------------------------
+
+async def scrape_data(ctx, page) -> dict[str, Any]:
+    """Scrape toutes les données DG depuis une session authentifiée."""
     result: dict[str, Any] = {}
 
-    async with async_playwright() as pw:
-        ctx = await pw.chromium.launch_persistent_context(
-            user_data_dir=USER_DATA_DIR,
-            channel="chrome",
-            headless=False,
-            no_viewport=True,
-            locale="fr-FR",
-            timezone_id="Europe/Paris",
-            args=["--window-position=-2000,0", "--window-size=1200,800"],
-        )
-        page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+    # 1) Account dashboard
+    log("navigate to account dashboard")
+    try:
+        await page.goto(f"{BASE_URL}/customer/account/index/",
+                        wait_until="domcontentloaded", timeout=30_000)
+    except Exception as e:
+        log(f"navigation failed: {e}")
+        return {"state": "error", "error": str(e)}
 
-        # 1) Account dashboard
-        log("navigate to account dashboard")
-        try:
-            await page.goto(f"{BASE_URL}/customer/account/index/",
-                          wait_until="domcontentloaded", timeout=30_000)
-        except Exception as e:
-            log(f"navigation failed: {e}")
-            await ctx.close()
-            return {"state": "error", "error": str(e)}
+    await page.wait_for_timeout(2000)
+    url = page.url
 
-        await page.wait_for_timeout(2000)
-        url = page.url
+    if "customer/account/login" in url:
+        return {"state": "expired"}
 
-        if "customer/account/login" in url:
-            log("session expired — redirected to login")
-            await ctx.close()
-            return {"state": "expired"}
+    html = await page.content()
+    for pat in [r'Bonjour,?\s*([\w ]+)', r"Hello,\s*([\w ]+)",
+                r'class="logged-in[^"]*">.*?(\w[\w ]+)</span>']:
+        m = re.search(pat, html, re.I | re.DOTALL)
+        if m:
+            result["customer_name"] = m.group(1).strip()
+            break
 
-        html = await page.content()
-        for pat in [r'Bonjour,?\s*([\w ]+)', r"Hello,\s*([\w ]+)",
-                    r'class="logged-in[^"]*">.*?(\w[\w ]+)</span>']:
-            m = re.search(pat, html, re.I | re.DOTALL)
-            if m:
-                result["customer_name"] = m.group(1).strip()
-                break
+    # 2) Order history
+    log("navigate to order history")
+    try:
+        await page.goto(f"{BASE_URL}/sales/order/history/",
+                        wait_until="domcontentloaded", timeout=30_000)
+        await page.wait_for_timeout(1500)
+        if "login" not in page.url:
+            order_html = await page.content()
+            result["orders"] = parse_orders(order_html)
+            log(f"orders: {len(result['orders'])}")
+    except Exception as e:
+        log(f"orders failed: {e}")
+        result["orders"] = []
 
-        # 2) Order history
-        log("navigate to order history")
-        try:
-            await page.goto(f"{BASE_URL}/sales/order/history/",
-                          wait_until="domcontentloaded", timeout=30_000)
-            await page.wait_for_timeout(1500)
-            if "login" not in page.url:
-                order_html = await page.content()
-                result["orders"] = parse_orders(order_html)
-                log(f"orders: {len(result['orders'])}")
-        except Exception as e:
-            log(f"orders failed: {e}")
-            result["orders"] = []
+    if not result.get("orders"):
+        result["orders"] = []
 
-        if not result.get("orders"):
-            result["orders"] = []
+    # 3) Customer sections API
+    log("fetch customer sections")
+    try:
+        ts = int(time.time())
+        sections_data = await page.evaluate(f"""
+            async () => {{
+                const r = await fetch('/customer/section/load/?sections=machine_customer_section,premio-points&force_new_section_timestamp=true&_={ts}', {{
+                    headers: {{'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json'}}
+                }});
+                if (!r.ok) return null;
+                return await r.json();
+            }}
+        """)
+        if sections_data:
+            mc = sections_data.get("machine_customer_section") or {}
+            if isinstance(mc, dict):
+                machines = mc.get("machines") or mc.get("items") or []
+                if isinstance(machines, list) and machines:
+                    m = machines[0]
+                    result["machine_info"] = {
+                        "name": m.get("nickname") or m.get("name") or m.get("model_name", ""),
+                        "model": m.get("model_name", ""),
+                        "serial_number": m.get("serial_number", ""),
+                        "wifi_status": m.get("wifi_status", ""),
+                        "descaling_needed": bool(m.get("descaling_needed")),
+                    }
+            pp = sections_data.get("premio-points") or {}
+            if isinstance(pp, dict):
+                pts = pp.get("points") or pp.get("balance")
+                if pts is not None:
+                    result["loyalty_points"] = int(pts)
+                    log(f"loyalty_points: {result['loyalty_points']}")
+    except Exception as e:
+        log(f"sections failed: {e}")
 
-        # 3) Customer sections API
-        log("fetch customer sections")
-        try:
-            ts = int(time.time())
-            sections_data = await page.evaluate(f"""
+    # 4) GraphQL — machines + beverages
+    log("fetch GraphQL data")
+    try:
+        cookies = await ctx.cookies(BASE_URL)
+        token = next((c["value"] for c in cookies if c["name"] == "cai_magento_token"), None)
+
+        if token:
+            gql_machine = await page.evaluate(f"""
                 async () => {{
-                    const r = await fetch('/customer/section/load/?sections=machine_customer_section,premio-points&force_new_section_timestamp=true&_={ts}', {{
-                        headers: {{'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json'}}
+                    const r = await fetch('/graphql', {{
+                        method: 'POST',
+                        headers: {{
+                            'Content-Type': 'application/json',
+                            'Authorization': 'Bearer {token}',
+                            'X-Requested-With': 'XMLHttpRequest'
+                        }},
+                        body: JSON.stringify({{query: `query {{ customerMachines {{
+                            id name serial_number generation color
+                            main_fw_version connectivity_fw_version
+                            next_descaling_date descaling_required
+                            wifi current_status last_extraction_date last_activity_date
+                            is_active is_deleted
+                            model {{ name image_path type generation code }}
+                        }} }}`}})
                     }});
                     if (!r.ok) return null;
                     return await r.json();
                 }}
             """)
-            if sections_data:
-                mc = sections_data.get("machine_customer_section") or {}
-                if isinstance(mc, dict):
-                    machines = mc.get("machines") or mc.get("items") or []
-                    if isinstance(machines, list) and machines:
-                        m = machines[0]
-                        result["machine_info"] = {
-                            "name": m.get("nickname") or m.get("name") or m.get("model_name", ""),
-                            "model": m.get("model_name", ""),
-                            "serial_number": m.get("serial_number", ""),
-                            "wifi_status": m.get("wifi_status", ""),
-                            "descaling_needed": bool(m.get("descaling_needed")),
-                        }
-                pp = sections_data.get("premio-points") or {}
-                if isinstance(pp, dict):
-                    pts = pp.get("points") or pp.get("balance")
-                    if pts is not None:
-                        result["loyalty_points"] = int(pts)
-                        log(f"loyalty_points: {result['loyalty_points']}")
-        except Exception as e:
-            log(f"sections failed: {e}")
 
-        # 4) GraphQL — machines + beverages
-        log("fetch GraphQL data")
-        try:
-            cookies = await ctx.cookies(BASE_URL)
-            token = next((c["value"] for c in cookies if c["name"] == "cai_magento_token"), None)
+            if gql_machine:
+                machines = (gql_machine.get("data") or {}).get("customerMachines") or []
+                valid = [x for x in machines if not x.get("is_deleted")]
+                valid.sort(key=lambda x: x.get("last_extraction_date") or "", reverse=True)
+                if valid:
+                    m = valid[0]
+                    model = m.get("model") or {}
+                    result["machine_info"] = {
+                        "id": m.get("id"),
+                        "name": m.get("name", ""),
+                        "serial_number": m.get("serial_number", ""),
+                        "generation": m.get("generation", ""),
+                        "color": m.get("color", ""),
+                        "firmware_main": m.get("main_fw_version", ""),
+                        "firmware_connectivity": m.get("connectivity_fw_version", ""),
+                        "next_descaling_date": m.get("next_descaling_date", ""),
+                        "descaling_required": bool(m.get("descaling_required")),
+                        "wifi": m.get("wifi"),
+                        "current_status": m.get("current_status", ""),
+                        "last_extraction_date": m.get("last_extraction_date", ""),
+                        "last_activity_date": m.get("last_activity_date", ""),
+                        "model_name": model.get("name", ""),
+                        "model_image": model.get("image_path", ""),
+                    }
+                    machine_id = m.get("id")
 
-            if token:
-                gql_machine = await page.evaluate(f"""
+                    if machine_id:
+                        gql_bev = await page.evaluate(f"""
+                            async () => {{
+                                const r = await fetch('/graphql', {{
+                                    method: 'POST',
+                                    headers: {{
+                                        'Content-Type': 'application/json',
+                                        'Authorization': 'Bearer {token}',
+                                        'X-Requested-With': 'XMLHttpRequest'
+                                    }},
+                                    body: JSON.stringify({{query: `{{ customerMachineBeverageHistory(machineId: {machine_id}, pageSize: 100, pageNo: 1) {{
+                                        logs {{ id extraction_date beverage_name beverage_image overall_volume overall_temperature premio_points }}
+                                    }} }}`}})
+                                }});
+                                if (!r.ok) return null;
+                                return await r.json();
+                            }}
+                        """)
+                        if gql_bev:
+                            payload = (gql_bev.get("data") or {}).get("customerMachineBeverageHistory") or {}
+                            logs = payload.get("logs") or []
+                            history = [{"date": b.get("extraction_date", ""), "name": b.get("beverage_name", "")} for b in logs]
+                            result["beverage_history"] = history[:20]
+                            bev_counter = Counter(h["name"] for h in history if h["name"])
+                            total = sum(bev_counter.values())
+                            result["beverage_stats"] = {
+                                "total": total,
+                                "by_beverage": [{"name": n, "count": c, "percent": round(100 * c / total, 1)} for n, c in bev_counter.most_common(10)],
+                            }
+                            log(f"beverages: {total} total")
+
+            if "loyalty_points" not in result and token:
+                gql_pts = await page.evaluate(f"""
                     async () => {{
                         const r = await fetch('/graphql', {{
                             method: 'POST',
@@ -152,106 +482,20 @@ async def scrape_via_playwright() -> dict[str, Any]:
                                 'Authorization': 'Bearer {token}',
                                 'X-Requested-With': 'XMLHttpRequest'
                             }},
-                            body: JSON.stringify({{query: `query {{ customerMachines {{
-                                id name serial_number generation color
-                                main_fw_version connectivity_fw_version
-                                next_descaling_date descaling_required
-                                wifi current_status last_extraction_date last_activity_date
-                                is_active is_deleted
-                                model {{ name image_path type generation code }}
-                            }} }}`}})
+                            body: JSON.stringify({{query: `query {{ customer {{ points }} }}`}})
                         }});
                         if (!r.ok) return null;
                         return await r.json();
                     }}
                 """)
-
-                if gql_machine:
-                    machines = (gql_machine.get("data") or {}).get("customerMachines") or []
-                    valid = [x for x in machines if not x.get("is_deleted")]
-                    valid.sort(key=lambda x: x.get("last_extraction_date") or "", reverse=True)
-                    if valid:
-                        m = valid[0]
-                        model = m.get("model") or {}
-                        result["machine_info"] = {
-                            "id": m.get("id"),
-                            "name": m.get("name", ""),
-                            "serial_number": m.get("serial_number", ""),
-                            "generation": m.get("generation", ""),
-                            "color": m.get("color", ""),
-                            "firmware_main": m.get("main_fw_version", ""),
-                            "firmware_connectivity": m.get("connectivity_fw_version", ""),
-                            "next_descaling_date": m.get("next_descaling_date", ""),
-                            "descaling_required": bool(m.get("descaling_required")),
-                            "wifi": m.get("wifi"),
-                            "current_status": m.get("current_status", ""),
-                            "last_extraction_date": m.get("last_extraction_date", ""),
-                            "last_activity_date": m.get("last_activity_date", ""),
-                            "model_name": model.get("name", ""),
-                            "model_image": model.get("image_path", ""),
-                        }
-                        machine_id = m.get("id")
-
-                        # Beverages
-                        if machine_id:
-                            gql_bev = await page.evaluate(f"""
-                                async () => {{
-                                    const r = await fetch('/graphql', {{
-                                        method: 'POST',
-                                        headers: {{
-                                            'Content-Type': 'application/json',
-                                            'Authorization': 'Bearer {token}',
-                                            'X-Requested-With': 'XMLHttpRequest'
-                                        }},
-                                        body: JSON.stringify({{query: `{{ customerMachineBeverageHistory(machineId: {machine_id}, pageSize: 100, pageNo: 1) {{
-                                            logs {{ id extraction_date beverage_name beverage_image overall_volume overall_temperature premio_points }}
-                                        }} }}`}})
-                                    }});
-                                    if (!r.ok) return null;
-                                    return await r.json();
-                                }}
-                            """)
-                            if gql_bev:
-                                payload = (gql_bev.get("data") or {}).get("customerMachineBeverageHistory") or {}
-                                logs = payload.get("logs") or []
-                                history = [{"date": b.get("extraction_date", ""), "name": b.get("beverage_name", "")} for b in logs]
-                                result["beverage_history"] = history[:20]
-                                from collections import Counter
-                                bev_counter = Counter(h["name"] for h in history if h["name"])
-                                total = sum(bev_counter.values())
-                                result["beverage_stats"] = {
-                                    "total": total,
-                                    "by_beverage": [{"name": n, "count": c, "percent": round(100*c/total, 1)} for n, c in bev_counter.most_common(10)],
-                                }
-                                log(f"beverages: {total} total")
-
-                # Customer points fallback
-                if "loyalty_points" not in result:
-                    gql_pts = await page.evaluate(f"""
-                        async () => {{
-                            const r = await fetch('/graphql', {{
-                                method: 'POST',
-                                headers: {{
-                                    'Content-Type': 'application/json',
-                                    'Authorization': 'Bearer {token}',
-                                    'X-Requested-With': 'XMLHttpRequest'
-                                }},
-                                body: JSON.stringify({{query: `query {{ customer {{ points }} }}`}})
-                            }});
-                            if (!r.ok) return null;
-                            return await r.json();
-                        }}
-                    """)
-                    if gql_pts:
-                        pts = ((gql_pts.get("data") or {}).get("customer") or {}).get("points")
-                        if pts is not None:
-                            result["loyalty_points"] = int(pts)
-            else:
-                log("no cai_magento_token found in cookies")
-        except Exception as e:
-            log(f"graphql error: {e}")
-
-        await ctx.close()
+                if gql_pts:
+                    pts = ((gql_pts.get("data") or {}).get("customer") or {}).get("points")
+                    if pts is not None:
+                        result["loyalty_points"] = int(pts)
+        else:
+            log("no cai_magento_token found in cookies")
+    except Exception as e:
+        log(f"graphql error: {e}")
 
     has_data = bool(
         result.get("customer_name") or result.get("orders")
@@ -260,6 +504,10 @@ async def scrape_via_playwright() -> dict[str, Any]:
     result["state"] = "connected" if has_data else "degraded"
     return result
 
+
+# ---------------------------------------------------------------------------
+# Order parsing
+# ---------------------------------------------------------------------------
 
 def parse_orders(html: str) -> list[dict]:
     patterns = [
@@ -289,8 +537,11 @@ def parse_orders(html: str) -> list[dict]:
     return []
 
 
+# ---------------------------------------------------------------------------
+# Push data to HA
+# ---------------------------------------------------------------------------
+
 def push_to_ha(ha_url: str, ha_token: str, data: dict) -> tuple[int, int]:
-    """Push data via webhook + cookie via service."""
     body = json.dumps(data, default=str).encode()
     req = urllib.request.Request(
         f"{ha_url}/api/webhook/dolce_gusto_data_push",
@@ -322,50 +573,82 @@ def push_to_ha(ha_url: str, ha_token: str, data: dict) -> tuple[int, int]:
     return data_code, refresh_code
 
 
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
 async def amain() -> int:
-    ha_url = os.environ.get("HA_URL", "").rstrip("/")
+    ha_url = os.environ.get("HA_URL", HA_URL_DEF).rstrip("/")
     ha_token = os.environ.get("HA_TOKEN", "")
     dry_run = "--dry" in sys.argv
 
-    if not ha_url and not dry_run:
-        log("ERROR: HA_URL not set")
-        return 2
     if not ha_token and not dry_run:
         log("ERROR: HA_TOKEN not set")
         return 2
 
     log("=== scrape start (playwright) ===")
-    data = await scrape_via_playwright()
 
-    state = data.get("state", "unknown")
-    log(f"result: state={state}, customer={data.get('customer_name', '?')}, "
-        f"points={data.get('loyalty_points', '?')}, "
-        f"orders={len(data.get('orders', []))}, "
-        f"machine={'machine_info' in data}")
+    async_playwright = get_playwright()
+
+    async with async_playwright() as pw:
+        ctx = await pw.chromium.launch_persistent_context(
+            user_data_dir=USER_DATA_DIR,
+            channel="chrome",
+            headless=False,
+            no_viewport=True,
+            locale="fr-FR",
+            timezone_id="Europe/Paris",
+            args=["--window-position=-2000,0", "--window-size=1200,800"],
+        )
+        page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+
+        # Premier essai de scrape
+        data = await scrape_data(ctx, page)
+        state = data.get("state", "unknown")
+
+        log(f"result: state={state}, customer={data.get('customer_name', '?')}, "
+            f"points={data.get('loyalty_points', '?')}, "
+            f"orders={len(data.get('orders', []))}, "
+            f"machine={'machine_info' in data}")
+
+        # Si session expirée → re-login inline
+        if state == "expired":
+            email, password, cs_key = get_credentials()
+            if not email or not password or not cs_key:
+                log("ERROR: credentials missing for re-login (check env vars or Keychain)")
+                await ctx.close()
+                return 5
+
+            log("session expired — starting inline re-login with CapSolver")
+            try:
+                cs_token = solve_recaptcha(cs_key)
+            except Exception as e:
+                log(f"capsolver failed: {type(e).__name__}: {e}")
+                await ctx.close()
+                return 3
+
+            login_ok = await do_login(ctx, page, email, password, cs_token)
+            if not login_ok:
+                log("re-login failed")
+                await ctx.close()
+                return 4
+
+            # Push le cookie frais à HA
+            cookies = await ctx.cookies(BASE_URL)
+            push_cookie_to_ha(ha_url, ha_token, cookies)
+
+            # Re-scrape après login réussi
+            log("re-scraping after successful login...")
+            data = await scrape_data(ctx, page)
+            state = data.get("state", "unknown")
+            log(f"after re-login: state={state}, customer={data.get('customer_name', '?')}")
+
+        await ctx.close()
 
     if dry_run:
         log("DRY RUN — full data:")
         print(json.dumps(data, indent=2, default=str)[:5000])
         return 0
-
-    needs_login = state == "expired" or (state == "degraded" and not data.get("customer_name"))
-    if needs_login:
-        log(f"session needs renewal (state={state}) — triggering login script with CapSolver")
-        import subprocess
-        login_script = str(Path.home() / "dolce_gusto_playwright_login.py")
-        result = subprocess.run([login_script], capture_output=True, text=True, timeout=300,
-                              env={**os.environ})
-        log(f"login script exit: {result.returncode}")
-        if result.returncode == 0:
-            log("re-login ok, re-scraping...")
-            data = await scrape_via_playwright()
-            state = data.get("state", "unknown")
-            log(f"after re-login: state={state}")
-        else:
-            log(f"login failed (exit {result.returncode})")
-            if result.stdout:
-                log(f"stdout: {result.stdout[-300:]}")
-            return 4
 
     if state in ("connected", "degraded"):
         data_code, refresh_code = push_to_ha(ha_url, ha_token, data)

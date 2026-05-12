@@ -1,8 +1,8 @@
-#!/usr/bin/env python3
+#!/Users/iMac/.dolce_gusto_venv/bin/python3
 """Dolce Gusto — Heartbeat intelligent v3 (Python).
 
-Vérifie l'état de l'intégration DG dans HA et déclenche un re-login
-si la session est dégradée depuis trop longtemps.
+Remplace l'AppleScript fragile. Vérifie l'état de l'intégration DG dans HA
+et déclenche un re-login si la session est dégradée depuis trop longtemps.
 
 Flux :
   1. Vérifie sensor.dolce_gusto_account_2 via API HA
@@ -24,11 +24,12 @@ import time
 import urllib.request
 from pathlib import Path
 
+HA_URL_DEF = ""  # Set via HA_URL env var (in LaunchAgent plist)
 STATE_FILE = Path("/tmp/dolce-gusto-heartbeat.state")
 DEGRADED_SINCE_FILE = Path("/tmp/dolce-gusto-degraded-since")
-RELOGIN_COOLDOWN = 3600
-DEGRADED_THRESHOLD = 1800
-LOGIN_SCRIPT = Path.home() / "dolce_gusto_playwright_login.py"
+RELOGIN_COOLDOWN = 3600  # 1h minimum entre deux tentatives de re-login
+DEGRADED_THRESHOLD = 1800  # 30 min avant de tenter un re-login
+LOGIN_SCRIPT = Path.home() / "dolce-gusto-ha" / "dolce_gusto_playwright_login.py"
 
 
 def log(msg: str) -> None:
@@ -126,11 +127,8 @@ def attempt_relogin() -> bool:
 
 
 def main() -> int:
-    ha_url = os.environ.get("HA_URL", "").rstrip("/")
+    ha_url = os.environ.get("HA_URL", HA_URL_DEF).rstrip("/")
     ha_token = os.environ.get("HA_TOKEN", "")
-    if not ha_url:
-        log("ERROR: HA_URL not set")
-        return 2
     if not ha_token:
         log("ERROR: HA_TOKEN not set")
         return 2
@@ -170,6 +168,7 @@ def main() -> int:
             write_state("degraded")
             return 0
 
+        # Vérifier cooldown
         last_attempt_file = Path("/tmp/dolce-gusto-last-relogin")
         last_attempt = 0.0
         try:
@@ -181,6 +180,7 @@ def main() -> int:
             log(f"cooldown active (last attempt {int(now - last_attempt)}s ago)")
             return 0
 
+        # Tenter re-login
         last_attempt_file.write_text(str(now))
         if attempt_relogin():
             log("re-login successful")
