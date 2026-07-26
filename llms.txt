@@ -1,0 +1,57 @@
+# dolce-gusto-ha
+
+> Dolce Gusto integration for Home Assistant. Scrapes loyalty points, orders, machine info, and beverage stats from dolce-gusto.fr via Playwright, then pushes data to Home Assistant via webhook.
+
+## What it does
+
+- Exposes 5 sensors and 2 binary sensors in Home Assistant (loyalty points, last order, beverages, machine info, connection status, descaling alert)
+- A macOS LaunchAgent runs a Playwright scraper every 4 hours against dolce-gusto.fr (Imperva/Akamai/reCAPTCHA v3 protected site — real Chrome required)
+- Automatic session renewal: when the session expires, patchright + CapSolver solve reCAPTCHA v3 and refresh the login
+- Data is pushed to HA via a webhook (`dolce_gusto_data_push`)
+- Installable via HACS (custom repository)
+
+## Key files
+
+- `custom_components/dolce_gusto/` — Home Assistant custom component (config flow, sensors, binary sensors, webhook handler)
+- `dolce_gusto_scrape_and_push.py` — Main scraper: Playwright + persistent Chrome profile, session detection, webhook push
+- `dolce_gusto_playwright_login.py` — Login automation with CapSolver reCAPTCHA bypass
+- `install.sh` — Installs venv, dependencies, LaunchAgents
+- `dolce_gusto_setup_keychain.sh` — Stores credentials in macOS Keychain
+
+## Requirements
+
+- macOS (scraper side)
+- Python 3.10+
+- Google Chrome
+- Home Assistant with long-lived access token
+- CapSolver API key (optional, ~0.30 EUR/year, for automatic login)
+
+## Architecture
+
+```
+Home Assistant (custom_components/dolce_gusto/)
+  <- config flow: email + password + CapSolver key
+  <- webhook dolce_gusto_data_push receives scraped data
+  <- services: dolce_gusto.update_cookie, dolce_gusto.refresh
+
+Mac (LaunchAgent every 4h): dolce_gusto_scrape_and_push.py
+  -> Playwright + persistent Chrome profile
+  -> scrape: account / orders / machine / beverages
+  -> expired session? -> dolce_gusto_playwright_login.py (CapSolver + patchright)
+  -> push data via webhook
+```
+
+## Why a scraper?
+
+dolce-gusto.fr is protected by Imperva WAF, Akamai Bot Manager, and reCAPTCHA v3 Enterprise. No HTTP library passes. Only real non-headless Chrome works. The scraper runs on Mac and pushes data to HA via webhook.
+
+## Installation
+
+```bash
+git clone https://github.com/p3x2007-ops/dolce-gusto-ha.git
+cd dolce-gusto-ha
+bash install.sh
+bash dolce_gusto_setup_keychain.sh
+```
+
+Then add the repository to HACS and install the "Dolce Gusto" integration.
