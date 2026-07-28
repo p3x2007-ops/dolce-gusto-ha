@@ -1,18 +1,16 @@
 #!/Users/iMac/.dolce_gusto_venv/bin/python3
-"""Dolce Gusto — Heartbeat intelligent v3 (Python).
+"""Dolce Gusto — Heartbeat v4 (webhook architecture).
 
-Remplace l'AppleScript fragile. Vérifie l'état de l'intégration DG dans HA
-et déclenche un re-login si la session est dégradée depuis trop longtemps.
+Vérifie la fraîcheur des données DG dans HA via input_datetime.dg_last_update.
+Si les données sont périmées (>6h), lance un scrape forcé.
 
 Flux :
-  1. Vérifie sensor.dolce_gusto_account_2 via API HA
-  2. Si "degraded" depuis >30 min → tente dolce_gusto_playwright_login.py
-  3. Si le re-login échoue → notification mobile via HA
-  4. Si tout OK → état "ok" persisté
+  1. Vérifie input_datetime.dg_last_update via API HA
+  2. Si périmé >6h → lance le scraper avec --now
+  3. Si le scrape échoue → notification mobile via HA
 
 Env vars :
   HA_URL, HA_TOKEN  (requis)
-  DG_EMAIL, DG_PASSWORD, DG_CAPSOLVER_KEY  (pour re-login auto)
 """
 from __future__ import annotations
 
@@ -25,11 +23,10 @@ import urllib.request
 from pathlib import Path
 
 HA_URL_DEF = ""  # Set via HA_URL env var (in LaunchAgent plist)
-STATE_FILE = Path("/tmp/dolce-gusto-heartbeat.state")
-DEGRADED_SINCE_FILE = Path("/tmp/dolce-gusto-degraded-since")
-RELOGIN_COOLDOWN = 3600  # 1h minimum entre deux tentatives de re-login
-DEGRADED_THRESHOLD = 1800  # 30 min avant de tenter un re-login
-LOGIN_SCRIPT = Path.home() / "dolce-gusto-ha" / "dolce_gusto_playwright_login.py"
+SCRAPER_SCRIPT = Path.home() / "dolce-gusto-ha" / "dolce_gusto_scrape_and_push.py"
+STALE_THRESHOLD = 6 * 3600  # 6h — données considérées périmées
+SCRAPE_COOLDOWN = 3600  # 1h minimum entre deux scrapes forcés
+LAST_SCRAPE_FILE = Path("/tmp/dolce-gusto-last-forced-scrape")
 
 
 def log(msg: str) -> None:
@@ -68,61 +65,30 @@ def ha_post(ha_url: str, ha_token: str, path: str, data: dict | None = None) -> 
         return 0
 
 
-def read_state() -> str:
-    try:
-        return STATE_FILE.read_text().strip()
-    except OSError:
-        return ""
-
-
-def write_state(state: str) -> None:
-    STATE_FILE.write_text(state)
-
-
-def get_degraded_since() -> float:
-    try:
-        return float(DEGRADED_SINCE_FILE.read_text().strip())
-    except (OSError, ValueError):
-        return 0.0
-
-
-def set_degraded_since(ts: float) -> None:
-    DEGRADED_SINCE_FILE.write_text(str(ts))
-
-
-def clear_degraded_since() -> None:
-    try:
-        DEGRADED_SINCE_FILE.unlink()
-    except OSError:
-        pass
-
-
 def notify_ha(ha_url: str, ha_token: str, message: str, title: str = "Dolce Gusto") -> None:
     ha_post(ha_url, ha_token, "/api/services/notify/persistent_notification", {
         "message": message, "title": title,
     })
 
 
-def attempt_relogin() -> bool:
-    if not LOGIN_SCRIPT.exists():
-        log(f"login script not found: {LOGIN_SCRIPT}")
+def attempt_scrape() -> bool:
+    if not SCRAPER_SCRIPT.exists():
+        log(f"scraper not found: {SCRAPER_SCRIPT}")
         return False
-    log("attempting re-login via playwright...")
+    log("launching forced scrape...")
     try:
         result = subprocess.run(
-            [str(LOGIN_SCRIPT)],
+            [sys.executable, str(SCRAPER_SCRIPT), "--now"],
             timeout=300,
             capture_output=True, text=True,
             env={**os.environ},
         )
-        log(f"re-login exit code: {result.returncode}")
-        if result.returncode == 0:
-            return True
-        log(f"re-login stderr: {result.stderr[-200:]}" if result.stderr else "no stderr")
+        log(f"scrape exit code: {result.returncode}")
+        return result.returncode == 0
     except subprocess.TimeoutExpired:
-        log("re-login timeout (300s)")
+        log("scrape timeout (300s)")
     except Exception as e:
-        log(f"re-login exception: {type(e).__name__}: {e}")
+        log(f"scrape exception: {type(e).__name__}: {e}")
     return False
 
 
@@ -133,72 +99,52 @@ def main() -> int:
         log("ERROR: HA_TOKEN not set")
         return 2
 
-    log("check sensor.dolce_gusto_account_2")
-    code, data = ha_get(ha_url, ha_token, "/api/states/sensor.dolce_gusto_account_2")
+    log("check input_datetime.dg_last_update")
+    code, data = ha_get(ha_url, ha_token, "/api/states/input_datetime.dg_last_update")
     if code != 200 or not data:
         log(f"cannot read entity state (HTTP {code})")
         return 1
 
     state = data.get("state", "unknown")
+    last_updated = data.get("last_updated", "")
     log(f"state={state}")
 
-    now = time.time()
-    prev_state = read_state()
+    if state in ("unknown", "unavailable", ""):
+        log("no data yet — triggering initial scrape")
+    else:
+        from datetime import datetime, timezone
+        try:
+            updated_dt = datetime.fromisoformat(last_updated.replace("Z", "+00:00"))
+            age_s = (datetime.now(timezone.utc) - updated_dt).total_seconds()
+            log(f"data age: {int(age_s/60)}min")
+            if age_s < STALE_THRESHOLD:
+                log("data fresh — nothing to do")
+                return 0
+        except (ValueError, TypeError) as e:
+            log(f"cannot parse last_updated: {e}")
 
-    if state in ("connected", "ok", "active"):
-        write_state("ok")
-        clear_degraded_since()
-        if prev_state == "degraded":
-            log("recovered from degraded state")
-            notify_ha(ha_url, ha_token, "Session Dolce Gusto restauree avec succes.")
+    now = time.time()
+    last_scrape = 0.0
+    try:
+        last_scrape = float(LAST_SCRAPE_FILE.read_text().strip())
+    except (OSError, ValueError):
+        pass
+
+    if now - last_scrape < SCRAPE_COOLDOWN:
+        log(f"cooldown active (last scrape {int(now - last_scrape)}s ago)")
         return 0
 
-    if state in ("degraded", "unknown", "unavailable"):
-        degraded_since = get_degraded_since()
-        if degraded_since == 0.0:
-            set_degraded_since(now)
-            log("first degraded detection, waiting...")
-            write_state("degraded")
-            return 0
-
-        elapsed = now - degraded_since
-        log(f"degraded since {int(elapsed)}s ago (threshold: {DEGRADED_THRESHOLD}s)")
-
-        if elapsed < DEGRADED_THRESHOLD:
-            write_state("degraded")
-            return 0
-
-        # Vérifier cooldown
-        last_attempt_file = Path("/tmp/dolce-gusto-last-relogin")
-        last_attempt = 0.0
-        try:
-            last_attempt = float(last_attempt_file.read_text().strip())
-        except (OSError, ValueError):
-            pass
-
-        if now - last_attempt < RELOGIN_COOLDOWN:
-            log(f"cooldown active (last attempt {int(now - last_attempt)}s ago)")
-            return 0
-
-        # Tenter re-login
-        last_attempt_file.write_text(str(now))
-        if attempt_relogin():
-            log("re-login successful")
-            write_state("recovering")
-            clear_degraded_since()
-            return 0
-        else:
-            log("re-login failed — notifying")
-            notify_ha(ha_url, ha_token,
-                      "Re-login automatique Dolce Gusto echoue. "
-                      "Verifiez manuellement la session.",
-                      "Dolce Gusto - Session expiree")
-            write_state("failed")
-            return 3
-
-    log(f"unexpected state: {state}")
-    write_state(state)
-    return 0
+    LAST_SCRAPE_FILE.write_text(str(now))
+    if attempt_scrape():
+        log("forced scrape successful")
+        return 0
+    else:
+        log("forced scrape failed — notifying")
+        notify_ha(ha_url, ha_token,
+                  "Scrape automatique Dolce Gusto echoue. "
+                  "Verifiez les logs /tmp/dolce-gusto-playwright.out.log",
+                  "Dolce Gusto - Scrape echoue")
+        return 3
 
 
 if __name__ == "__main__":

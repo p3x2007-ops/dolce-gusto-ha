@@ -38,6 +38,8 @@ LOGIN_URL = f"{BASE_URL}/customer/account/login/"
 SITEKEY = "6LeLpHAoAAAAAJPhOpL_JvPOQLuIKhyaKcNfk7Nf"
 PAGE_ACTION = "login"
 USER_DATA_DIR = "/Users/iMac/.dolce_gusto_playwright_profile"
+LOCKOUT_FILE = "/tmp/dg_lockout"
+LOCKOUT_COOLDOWN = 4 * 3600  # 4h avant de retenter après un ACCOUNT LOCKED
 
 IMPERVA_COOKIES = {
     "_abck", "bm_mi", "bm_s", "bm_so", "bm_ss", "bm_sc", "bm_sz",
@@ -50,6 +52,39 @@ def log(msg: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Lockout management — prevent hammering when account is locked
+# ---------------------------------------------------------------------------
+
+def is_locked_out() -> bool:
+    try:
+        with open(LOCKOUT_FILE) as f:
+            ts = float(f.read().strip())
+        elapsed = time.time() - ts
+        if elapsed < LOCKOUT_COOLDOWN:
+            remaining = int((LOCKOUT_COOLDOWN - elapsed) / 60)
+            log(f"LOCKOUT active — account locked {int(elapsed/60)}min ago, "
+                f"retry in {remaining}min")
+            return True
+        os.remove(LOCKOUT_FILE)
+    except (FileNotFoundError, ValueError):
+        pass
+    return False
+
+
+def set_lockout() -> None:
+    with open(LOCKOUT_FILE, "w") as f:
+        f.write(str(time.time()))
+    log(f"LOCKOUT set — no login attempts for {LOCKOUT_COOLDOWN // 3600}h")
+
+
+def clear_lockout() -> None:
+    try:
+        os.remove(LOCKOUT_FILE)
+    except FileNotFoundError:
+        pass
+
+
+# ---------------------------------------------------------------------------
 # CapSolver — reCAPTCHA v3 Enterprise token
 # ---------------------------------------------------------------------------
 
@@ -58,11 +93,34 @@ def cap_post(url: str, data: dict) -> dict:
         url, data=json.dumps(data).encode(),
         headers={"Content-Type": "application/json"}, method="POST",
     )
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.loads(r.read())
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        raise urllib.error.HTTPError(e.url, e.code, f"{e.reason} — {body}", e.headers, None) from None
+
+
+def check_capsolver_balance(client_key: str) -> float:
+    try:
+        r = cap_post("https://api.capsolver.com/getBalance", {"clientKey": client_key})
+        return float(r.get("balance", 0))
+    except Exception:
+        return -1.0
 
 
 def solve_recaptcha(client_key: str) -> str:
+    balance = check_capsolver_balance(client_key)
+    if balance == 0.0:
+        raise RuntimeError("CapSolver balance is 0 — recharge required at capsolver.com")
+    if balance < 0:
+        log("capsolver: balance check failed (continuing anyway)")
+    else:
+        log(f"capsolver: balance=${balance:.4f}")
     log("capsolver: createTask")
     task = cap_post("https://api.capsolver.com/createTask", {
         "clientKey": client_key,
@@ -145,8 +203,13 @@ async def human_delay(a: float = 0.8, b: float = 2.0) -> None:
 # Login inline — Playwright + CapSolver
 # ---------------------------------------------------------------------------
 
+class AccountLocked(Exception):
+    pass
+
+
 async def do_login(ctx, page, email: str, password: str, cs_token: str) -> bool:
-    """Login sur la page courante ou en naviguant vers LOGIN_URL. Retourne True si ok."""
+    """Login sur la page courante ou en naviguant vers LOGIN_URL.
+    Retourne True si ok. Lève AccountLocked si le compte est verrouillé."""
     log("login: warmup homepage")
     try:
         await page.goto(f"{BASE_URL}/", wait_until="load", timeout=60_000)
@@ -186,8 +249,8 @@ async def do_login(ctx, page, email: str, password: str, cs_token: str) -> bool:
 
     html = await page.content()
     if "temporairement bloqué" in html.lower():
-        log("login: account locked")
-        return False
+        log("login: account locked (detected on login page)")
+        raise AccountLocked()
 
     # Override grecaptcha.execute
     await page.evaluate(
@@ -257,6 +320,7 @@ async def do_login(ctx, page, email: str, password: str, cs_token: str) -> bool:
     html = await page.content()
     if "temporairement bloqué" in html.lower():
         log("login: ACCOUNT LOCKED after submit")
+        raise AccountLocked()
     elif "identifiant" in html.lower() and "incorrect" in html.lower():
         log("login: bad credentials")
     else:
@@ -264,42 +328,6 @@ async def do_login(ctx, page, email: str, password: str, cs_token: str) -> bool:
     return False
 
 
-# ---------------------------------------------------------------------------
-# Push cookie to HA after login
-# ---------------------------------------------------------------------------
-
-def push_cookie_to_ha(ha_url: str, ha_token: str, cookies: list[dict]) -> None:
-    cookie_hdr = "; ".join(
-        f"{c['name']}={c['value']}" for c in cookies if c["name"] not in IMPERVA_COOKIES
-    )
-    log(f"pushing cookie ({len(cookie_hdr)} chars) to HA")
-
-    body = json.dumps({"cookie": cookie_hdr}).encode()
-    req = urllib.request.Request(
-        f"{ha_url}/api/services/dolce_gusto/update_cookie",
-        data=body, method="POST",
-        headers={"Authorization": f"Bearer {ha_token}", "Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            log(f"dolce_gusto.update_cookie -> {r.status}")
-            return
-    except urllib.error.HTTPError as e:
-        log(f"dolce_gusto.update_cookie -> {e.code}")
-    except Exception as e:
-        log(f"dolce_gusto.update_cookie -> error: {e}")
-
-    # Fallback python_script
-    req2 = urllib.request.Request(
-        f"{ha_url}/api/services/python_script/save_dg_cookie",
-        data=body, method="POST",
-        headers={"Authorization": f"Bearer {ha_token}", "Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req2, timeout=30) as r:
-            log(f"save_dg_cookie fallback -> {r.status}")
-    except Exception as e:
-        log(f"save_dg_cookie fallback -> error: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -538,39 +566,23 @@ def parse_orders(html: str) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# Push data to HA
+# Push data to HA via webhook (no auth needed, no integration dependency)
 # ---------------------------------------------------------------------------
 
-def push_to_ha(ha_url: str, ha_token: str, data: dict) -> tuple[int, int]:
+def push_to_ha(ha_url: str, data: dict) -> int:
     body = json.dumps(data, default=str).encode()
     req = urllib.request.Request(
         f"{ha_url}/api/webhook/dolce_gusto_data_push",
         data=body, method="POST",
         headers={"Content-Type": "application/json"},
     )
-    data_code = 0
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
-            data_code = r.status
+            return r.status
     except urllib.error.HTTPError as e:
-        data_code = e.code
+        return e.code
     except Exception:
-        pass
-
-    body2 = json.dumps({}).encode()
-    req2 = urllib.request.Request(
-        f"{ha_url}/api/services/dolce_gusto/refresh",
-        data=body2, method="POST",
-        headers={"Authorization": f"Bearer {ha_token}", "Content-Type": "application/json"},
-    )
-    refresh_code = 0
-    try:
-        with urllib.request.urlopen(req2, timeout=15) as r:
-            refresh_code = r.status
-    except Exception:
-        pass
-
-    return data_code, refresh_code
+        return 0
 
 
 # ---------------------------------------------------------------------------
@@ -579,12 +591,18 @@ def push_to_ha(ha_url: str, ha_token: str, data: dict) -> tuple[int, int]:
 
 async def amain() -> int:
     ha_url = os.environ.get("HA_URL", HA_URL_DEF).rstrip("/")
-    ha_token = os.environ.get("HA_TOKEN", "")
     dry_run = "--dry" in sys.argv
 
-    if not ha_token and not dry_run:
-        log("ERROR: HA_TOKEN not set")
+    if not ha_url and not dry_run:
+        log("ERROR: HA_URL not set")
         return 2
+
+    # Jitter 0-3min pour éviter un pattern trop régulier (détection bot)
+    if "--dry" not in sys.argv and "--now" not in sys.argv:
+        jitter = random.randint(0, 180)
+        if jitter > 10:
+            log(f"jitter: waiting {jitter}s")
+            await asyncio.sleep(jitter)
 
     log("=== scrape start (playwright) ===")
 
@@ -611,31 +629,65 @@ async def amain() -> int:
             f"orders={len(data.get('orders', []))}, "
             f"machine={'machine_info' in data}")
 
-        # Si session expirée → re-login inline
+        # Si session expirée → re-login inline (avec retry si browser crash)
         if state == "expired":
+            if is_locked_out():
+                log("skipping login — in lockout cooldown period")
+                await ctx.close()
+                return 6
+
             email, password, cs_key = get_credentials()
             if not email or not password or not cs_key:
                 log("ERROR: credentials missing for re-login (check env vars or Keychain)")
                 await ctx.close()
                 return 5
 
-            log("session expired — starting inline re-login with CapSolver")
-            try:
-                cs_token = solve_recaptcha(cs_key)
-            except Exception as e:
-                log(f"capsolver failed: {type(e).__name__}: {e}")
-                await ctx.close()
-                return 3
+            login_ok = False
+            for attempt in range(2):
+                if attempt > 0:
+                    log(f"retry #{attempt}: relaunching browser context...")
+                    try:
+                        await ctx.close()
+                    except Exception:
+                        pass
+                    ctx = await pw.chromium.launch_persistent_context(
+                        user_data_dir=USER_DATA_DIR,
+                        channel="chrome",
+                        headless=False,
+                        no_viewport=True,
+                        locale="fr-FR",
+                        timezone_id="Europe/Paris",
+                        args=["--window-position=-2000,0", "--window-size=1200,800"],
+                    )
+                    page = ctx.pages[0] if ctx.pages else await ctx.new_page()
 
-            login_ok = await do_login(ctx, page, email, password, cs_token)
+                log("session expired — starting inline re-login with CapSolver")
+                try:
+                    cs_token = solve_recaptcha(cs_key)
+                except Exception as e:
+                    log(f"capsolver failed: {type(e).__name__}: {e}")
+                    await ctx.close()
+                    return 3
+
+                try:
+                    login_ok = await do_login(ctx, page, email, password, cs_token)
+                except AccountLocked:
+                    set_lockout()
+                    await ctx.close()
+                    return 6
+                except Exception as e:
+                    log(f"login crashed: {type(e).__name__}: {e}")
+                    login_ok = False
+
+                if login_ok:
+                    break
+
             if not login_ok:
-                log("re-login failed")
+                log("re-login failed after retries")
                 await ctx.close()
                 return 4
 
-            # Push le cookie frais à HA
-            cookies = await ctx.cookies(BASE_URL)
-            push_cookie_to_ha(ha_url, ha_token, cookies)
+            clear_lockout()
 
             # Re-scrape après login réussi
             log("re-scraping after successful login...")
@@ -651,8 +703,8 @@ async def amain() -> int:
         return 0
 
     if state in ("connected", "degraded"):
-        data_code, refresh_code = push_to_ha(ha_url, ha_token, data)
-        log(f"push: data_webhook={data_code}, refresh={refresh_code}")
+        code = push_to_ha(ha_url, data)
+        log(f"push: webhook={code}")
     else:
         log(f"not pushing (state={state})")
         return 3
